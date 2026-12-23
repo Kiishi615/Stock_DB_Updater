@@ -1,551 +1,638 @@
+"""NGX daily closing prices and date-exact gap recovery (Kobo Terminal).
+
+No network, database, registry writes or notifications on import. The CLI's
+--dry-run permits read-only API calls and, for backfill planning, DB reads.
 """
-daily_stock_ingest.py — Fetch today's closing prices for all Nigerian stocks
-from TradingView Screener and upsert them into the Postgres stock_prices table.
-
-Usage:
-    python daily_stock_ingest.py
-    python daily_stock_ingest.py --dry-run
-
-Prerequisites:
-    pip install tradingview-screener psycopg2-binary python-dotenv
-
-Set in .env:
-    DATABASE_URL=postgresql://user:pass@host:5432/dbname
-"""
-
 import argparse
+from datetime import date, datetime, time as daytime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 import json
-import math
 import os
+from pathlib import Path
 import re
 import sys
-import tempfile
 import time
 import unicodedata
-import urllib.request
-from urllib.parse import urlparse
-from datetime import datetime, timezone, timedelta
-from pathlib import Path
+from urllib.parse import quote, urlencode
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.error import HTTPError, URLError
 
-import psycopg2
-from psycopg2.extras import execute_values
-from dotenv import load_dotenv
-from requests.exceptions import RequestException
-import requests
-from tradingview_screener import Query, Column
-
-# ---------------------------------------------------------------------------
-# Config
-# ---------------------------------------------------------------------------
-SCRIPT_DIR = Path(__file__).resolve().parent
-load_dotenv(SCRIPT_DIR / ".env")
-
-MAPPING_FILE = SCRIPT_DIR / "stock_mapping.json"
-IDENTITY_FILE = SCRIPT_DIR / "stock_identities.json"
-RECOVERY_REPORT = SCRIPT_DIR / "ticker_recovery_report.json"
-DATABASE_URL = os.environ.get("DATABASE_URL")
-TELEGRAM_API_KEY = (os.environ.get("TELEGRAM_API_KEY") or "").strip() or None
-TELEGRAM_CHAT_ID = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip() or None
-
-# West Africa Time = UTC+1
+ROOT = Path(__file__).resolve().parent
 WAT = timezone(timedelta(hours=1))
+API = "https://koboterminal.com/api/"
+INDEX_ASI = "ASI"
+REPORT = ROOT / "ticker_recovery_report.json"
+STATE = ROOT / "universe_state.json"
+HISTORY_TIERS = {"hobby", "starter", "professional", "institutional"}
+SOURCE_NAME = "Kobo Terminal"
+# The provider documents final equity closes after 16:00 WAT.
+FINAL_REFRESH = daytime(16, 0)
+MARKET_CLOSE = daytime(14, 30)
 
 
-# ---------------------------------------------------------------------------
-# Load mapping
-# ---------------------------------------------------------------------------
-def load_mapping() -> dict[str, str]:
-    """Load stock_mapping.json → {db_stock_name: tv_ticker}"""
-    if not MAPPING_FILE.exists():
-        print(f"ERROR: {MAPPING_FILE} not found.")
-        print("Run the mapping generator first.")
-        sys.exit(1)
-
-    with open(MAPPING_FILE, encoding="utf-8") as f:
-        mapping = json.load(f)
-
-    # Filter out any empty values (removed bad matches leave blank lines)
-    mapping = {k: v for k, v in mapping.items() if v}
-    print(f"  Loaded {len(mapping)} stock mappings.")
-    return mapping
+class DataError(RuntimeError):
+    pass
 
 
-# ---------------------------------------------------------------------------
-# Fetch from TradingView
-# ---------------------------------------------------------------------------
-# Index tickers are used for reporting; all instruments are queried directly.
-INDEX_TICKERS = [
-    "NSENG:ASI",
-    "NSENG:NGX30",
-    "NSENG:NGXBNK",
-    "NSENG:NGXINS",
-    "NSENG:NGXOILGAS",
-    "NSENG:NGXPENSION",
-    "NSENG:NGXPREMIUM",
-]
+class QuotaError(DataError):
+    pass
 
 
-def fetch_all_nigerian_stocks(mapping: dict[str, str]) -> dict[str, dict]:
-    """
-    Fetch every mapped instrument directly, including funds and indices.
-    Country scans omit some otherwise available symbols. Explicit tickers use
-    the global scanner; do not add set_markets("nigeria") to these queries.
-    Returns {ticker: {"close": float, "volume": int}, ...}
-    """
-    result = {}
+class EntitlementError(DataError):
+    pass
 
-    tickers = list(dict.fromkeys(mapping.values()))
-    for offset in range(0, len(tickers), 100):
-        batch = tickers[offset:offset + 100]
-        query = (Query().select("name", "description", "isin", "type", "close", "volume")
-                 .set_tickers(*batch).limit(len(batch)))
-        for attempt in range(3):
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class Kobo:
+    def __init__(self, key, max_requests=25, sleep=time.sleep, clock=time.monotonic):
+        if not key:
+            raise DataError("KOBO_API_KEY is missing")
+        self.key = key
+        self.opener = build_opener(NoRedirect)
+        self.sleep, self.clock = sleep, clock
+        self.remaining = max_requests
+        self.last_request = None
+        self.spacing = 6.5  # <= 10/minute, including retries
+        self.tier = "unknown"
+
+    def get(self, path, params=None):
+        if not path.startswith(("ngxdata/", "keys/")):
+            raise DataError("Invalid API endpoint")
+        url = API + path + ("?" + urlencode(params) if params else "")
+        for attempt in range(2):
+            if self.remaining <= 0:
+                raise QuotaError("Per-run request budget exhausted")
+            if self.last_request is not None:
+                self.sleep(max(0, self.spacing - (self.clock() - self.last_request)))
+            self.last_request = self.clock()
+            self.remaining -= 1
+            req = Request(url, headers={"X-API-Key": self.key, "Accept": "application/json",
+                                       "User-Agent": "Stock_DB_Updater/2"})
             try:
-                total, df = query.get_scanner_data(timeout=30)
-                break
-            except RequestException:
-                if attempt == 2:
-                    raise
-                time.sleep(2 ** attempt)
-        if total > len(df):
-            raise RuntimeError(f"TradingView response truncated: {len(df)} of {total}")
-        for _, row in df.iterrows():
-            if row["ticker"] in batch:
-                result[row["ticker"]] = row.to_dict()
+                with self.opener.open(req, timeout=25) as response:
+                    payload = json.load(response)
+                if not isinstance(payload, dict) or payload.get("success") is False:
+                    raise DataError("Provider returned an unsuccessful or invalid response: " + path)
+                return payload
+            except HTTPError as exc:
+                if exc.code == 429:
+                    raise QuotaError("Provider rate limit reached; no further requests") from None
+                if exc.code in (401, 403):
+                    raise EntitlementError("Provider denied access: " + path) from None
+                if exc.code < 500 or attempt:
+                    raise DataError(f"Provider HTTP {exc.code}: {path}") from None
+            except (URLError, TimeoutError, OSError, ValueError):
+                if attempt:
+                    raise DataError("Provider request failed: " + path) from None
+            self.sleep(2)
+        raise DataError("Provider request failed: " + path)
 
-    idx_count = sum(ticker in INDEX_TICKERS for ticker in result)
-    print(f"  Fetched {len(result) - idx_count} stocks/funds from TradingView.")
-    print(f"  Fetched {idx_count} indices from TradingView.")
+    def usage(self):
+        info = self.get("keys/info")
+        try:
+            self.tier = str(info["tier"]).lower()
+            used, limit = int(info["requests_today"]), int(info["requests_limit"])
+            maximum = int(info["rate_limit"])
+            if used < 0 or limit < used or maximum <= 0:
+                raise ValueError()
+            self.spacing = max(6.5, 60 / maximum + .5)
+            # Reserve a small margin for other consumers and provider accounting.
+            self.remaining = min(self.remaining, max(0, limit - used - 5))
+        except (TypeError, ValueError, KeyError):
+            raise DataError("Provider quota information was incomplete") from None
 
+
+def normalized_name(value):
+    value = str(value or "").lower().replace("&", " and ")
+    words = re.findall(r"[a-z0-9]+", unicodedata.normalize("NFKD", value))
+    return " ".join(w for w in words if w not in {"plc", "limited", "ltd", "inc", "incorporated"})
+
+
+def iso_day(value):
+    """Accept explicitly dated session records; never derive a date from now()."""
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T.*)?", value):
+        raise DataError("Missing or invalid source session date")
+    try:
+        if "T" in value:
+            datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return date.fromisoformat(value[:10])
+    except ValueError:
+        raise DataError("Invalid source session date") from None
+
+
+def timestamp(value):
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            raise ValueError()
+        return parsed.astimezone(WAT)
+    except (TypeError, AttributeError, ValueError):
+        raise DataError("Missing or invalid timezone-aware provider timestamp") from None
+
+
+def number(value, *, positive=False, integral=False, nullable=False):
+    if value is None and nullable:
+        return None
+    if isinstance(value, bool):
+        raise DataError("Invalid numeric field")
+    try:
+        result = Decimal(str(value))
+        if not result.is_finite() or result < 0 or (positive and result == 0):
+            raise ValueError()
+        if integral:
+            if result != result.to_integral_value():
+                raise ValueError()
+            return int(result)
+        return result
+    except (InvalidOperation, TypeError, ValueError):
+        raise DataError("Invalid price or volume") from None
+
+
+def indexed(payload, field, identifier, count_field):
+    rows = payload.get(field)
+    if not isinstance(rows, list) or payload.get(count_field) != len(rows) or not rows:
+        raise DataError(f"Incomplete {field} snapshot")
+    result = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise DataError("Invalid quote row")
+        symbol = row.get(identifier)
+        if not isinstance(symbol, str) or not re.fullmatch(r"[A-Z0-9._-]+", symbol):
+            raise DataError("Invalid ticker")
+        if symbol in result:
+            raise DataError("Duplicate ticker in snapshot: " + symbol)
+        result[symbol] = row
     return result
 
 
-def missing_reason(data: dict | None) -> str | None:
-    """Use the same validation for ingestion, console output and notifications."""
-    if data is None:
-        return "not returned by direct ticker query (check rename/delisting/coverage)"
-    if data.get("identity_error"):
-        return data["identity_error"]
-    try:
-        if data.get("close") is None or not math.isfinite(float(data["close"])):
-            return "no finite close price"
-        if float(data["close"]) <= 0:
-            return "non-positive close price"
-        volume = data.get("volume")
-        # Missing volume is valid for indices and inactive trading sessions.
-        if volume is not None and not math.isnan(float(volume)):
-            if not math.isfinite(float(volume)) or float(volume) < 0:
-                return "invalid volume"
-    except (TypeError, ValueError, OverflowError):
-        return "invalid numeric data"
-    return None
+def load_json(path, default=None):
+    if not path.exists() and default is not None:
+        return default
+    with path.open(encoding="utf-8") as handle:
+        return json.load(handle)
 
 
-def normalized_name(name: str) -> str:
-    words = re.findall(r"[a-z0-9]+", unicodedata.normalize("NFKD", name).lower())
-    # Only discard legal suffixes, never distinctive words such as 'Mortgage'.
-    return " ".join(w for w in words if w not in {"plc", "limited", "ltd"})
+def write_json(path, value):
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+        json.dump(value, handle, indent=2, ensure_ascii=False, sort_keys=True)
+        handle.write("\n")
+        name = handle.name
+    os.replace(name, path)
 
 
-def load_identities() -> dict:
-    if not IDENTITY_FILE.exists():
-        raise RuntimeError("stock_identities.json is required for verified ticker recovery")
-    return json.loads(IDENTITY_FILE.read_text(encoding="utf-8"))
-
-
-def check_identities(mapping: dict, data: dict, identities: dict):
-    """A reused ticker must not silently attach another company's prices."""
+def load_registry():
+    mapping = load_json(ROOT / "stock_mapping.json")
+    identities = load_json(ROOT / "stock_identities.json")
+    evidence = load_json(ROOT / "universe_events.json")
+    registry = {}
     for name, ticker in mapping.items():
-        quote = data.get(ticker)
-        expected = identities.get(name, {}).get("isin")
-        if quote is not None and expected and quote.get("isin") != expected:
-            quote["identity_error"] = "ISIN missing or different from stored identity"
-
-
-def fetch_symbol_catalog() -> list[dict]:
-    """Candidate discovery only; candidates still require a direct quote/ISIN check."""
-    query = (Query().set_markets().select("description", "isin", "type")
-             .where(Column("exchange") == "NSENG").order_by("name").limit(1000))
-    total, frame = query.get_scanner_data(timeout=30)
-    if total > len(frame):
-        raise RuntimeError("TradingView name catalogue was truncated")
-    return frame.to_dict("records")
-
-
-def redirected_ticker(ticker: str) -> str | None:
-    """TradingView redirects some renamed symbol pages to their replacement."""
-    symbol = ticker.replace(":", "-")
-    response = requests.get(f"https://www.tradingview.com/symbols/{symbol}/", timeout=15)
-    if response.status_code == 404:
-        return None
-    response.raise_for_status()
-    url = urlparse(response.url)
-    match = re.fullmatch(r"/symbols/(NSENG-[A-Za-z0-9_]+)/?", url.path)
-    if url.hostname != "www.tradingview.com" or not match:
-        return None
-    candidate = match.group(1).replace("-", ":", 1)
-    return candidate if candidate != ticker else None
-
-
-def atomic_json(path: Path, value: dict):
-    """Replace complete JSON files; never leave a half-written mapping."""
-    temp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                         prefix=path.name + ".", suffix=".tmp", delete=False) as f:
-            temp_path = Path(f.name)
-            json.dump(value, f, ensure_ascii=False, indent=2, allow_nan=False)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temp_path, path)
-    finally:
-        if temp_path is not None and temp_path.exists():
-            temp_path.unlink()
-
-
-def recover_failed_tickers(mapping: dict, data: dict, identities: dict,
-                           dry_run: bool = False) -> tuple[dict, dict, dict]:
-    """Finish all recovery attempts and persist verified changes before upsert."""
-    original = mapping.copy()
-    mapping, data = mapping.copy(), {ticker: quote.copy() for ticker, quote in data.items()}
-    check_identities(mapping, data, identities)
-    failed = {name: ticker for name, ticker in mapping.items()
-              if missing_reason(data.get(ticker)) is not None}
-    report = {"checked_at": datetime.now(WAT).isoformat(), "dry_run": dry_run,
-              "initial_failures": list(failed), "recovered": [], "unresolved": [], "errors": []}
-    if not failed:
-        if not dry_run:
-            atomic_json(RECOVERY_REPORT, report)
-        return mapping, data, report
-
-    print(f"  Checking {len(failed)} failed instruments before upsert...")
-    deadline = time.monotonic() + 120
-    # A temporarily omitted quote is not necessarily a rename. Retry all failures first.
-    try:
-        data.update(fetch_all_nigerian_stocks(failed))
-        check_identities(mapping, data, identities)
-    except (RequestException, RuntimeError) as exc:
-        report["errors"].append(f"Failed-symbol retry: {type(exc).__name__}")
-    pending = {name: ticker for name, ticker in failed.items()
-               if missing_reason(data.get(ticker)) is not None}
-    for name in failed.keys() - pending.keys():
-        report["recovered"].append({"name": name, "old": failed[name], "new": failed[name],
-                                    "evidence": "original ticker returned valid data on retry"})
-    catalog = []
-    if pending:
-        try:
-            catalog = fetch_symbol_catalog()
-        except (RequestException, RuntimeError) as exc:
-            report["errors"].append(f"Name catalogue unavailable: {type(exc).__name__}")
-
-    proposals = {}
-    for name, old in pending.items():
-        if time.monotonic() >= deadline:
-            report["unresolved"].append({"name": name, "old": old,
-                                         "reason": "recovery time budget exhausted; retry next run"})
+        if not ticker:
             continue
-        identity = identities.get(name, {})
-        isin = identity.get("isin")
-        if not isin:
-            report["unresolved"].append({"name": name, "old": old,
-                                         "reason": "no stored ISIN; automatic replacement cannot verify identity"})
-            continue
-        names = {normalized_name(name), normalized_name(identity.get("tradingview_name", ""))} - {""}
-        candidates = {row["ticker"] for row in catalog
-                      if row["ticker"].startswith("NSENG:") and row["ticker"] != old
-                      and ((isin and row.get("isin") == isin)
-                           or normalized_name(row.get("description", "")) in names)}
-        # Full corporate renames may change every word. A redirect supplies another
-        # candidate, but cannot bypass the ISIN verification below.
-        if not candidates:
-            try:
-                redirect = redirected_ticker(old)
-                if redirect:
-                    candidates.add(redirect)
-            except RequestException as exc:
-                report["errors"].append(f"{name}: redirect lookup {type(exc).__name__}")
-        reason = "no replacement found"
-        if candidates:
-            try:
-                quotes = fetch_all_nigerian_stocks({ticker: ticker for ticker in sorted(candidates)})
-                verified = [ticker for ticker, quote in quotes.items()
-                            if quote.get("isin") == isin
-                            and quote.get("type") == identity.get("type")
-                            and missing_reason(quote) is None]
-                if len(verified) == 1:
-                    new = verified[0]
-                    if new in original.values():
-                        reason = "replacement ticker already belongs to another mapped instrument"
-                    else:
-                        proposals[name] = (old, new, quotes[new])
-                        continue
-                else:
-                    reason = "ambiguous replacements" if len(verified) > 1 else "no candidate passed ISIN/type/quote checks"
-            except (RequestException, RuntimeError) as exc:
-                reason = f"replacement quote unavailable: {type(exc).__name__}"
-        report["unresolved"].append({"name": name, "old": old, "reason": reason,
-                                     "candidates": sorted(candidates)})
-
-    for name, (old, new, quote) in proposals.items():
-        if sum(proposal[1] == new for proposal in proposals.values()) > 1:
-            report["unresolved"].append({"name": name, "old": old, "reason": "replacement collision"})
-            continue
-        mapping[name] = new
-        data[new] = quote
-        report["recovered"].append({"name": name, "old": old, "new": new,
-                                    "tradingview_name": quote.get("description"),
-                                    "isin": quote["isin"], "evidence": "same ISIN and type; valid direct quote"})
-        print(f"  Verified recovery: {name}: {old} -> {new} ({quote.get('description')})")
-
-    if not dry_run:
-        # Do not overwrite a manual edit made while network requests were running.
-        if mapping != original:
-            on_disk = json.loads(MAPPING_FILE.read_text(encoding="utf-8"))
-            if {k: v for k, v in on_disk.items() if v} != original:
-                raise RuntimeError("Mapping changed during recovery; refusing to overwrite it")
-            on_disk_identities = json.loads(IDENTITY_FILE.read_text(encoding="utf-8"))
-            if on_disk_identities != identities:
-                raise RuntimeError("Identities changed during recovery; refusing to overwrite them")
-            updated_identities = {name: identity.copy() for name, identity in identities.items()}
-            for item in report["recovered"]:
-                if item["old"] != item["new"]:
-                    updated_identities[item["name"]].update(
-                        ticker=item["new"], tradingview_name=item["tradingview_name"])
-            # The ISIN remains unchanged. Saving metadata first is safe even if
-            # the subsequent mapping replacement fails: no rows are upserted.
-            atomic_json(IDENTITY_FILE, updated_identities)
-            atomic_json(MAPPING_FILE, {**on_disk, **mapping})
-        atomic_json(RECOVERY_REPORT, report)
-    for item in report["unresolved"]:
-        print(f"  Unresolved: {item['name']}: {item['reason']}")
-    return mapping, data, report
-
-
-# ---------------------------------------------------------------------------
-# Build upsert rows
-# ---------------------------------------------------------------------------
-def build_rows(
-    mapping: dict[str, str],
-    tv_data: dict[str, dict],
-    trade_date: str,
-) -> list[tuple]:
-    """
-    Match DB stock names to TradingView data via the mapping.
-    Returns list of (stock_name, date, volume, price) tuples.
-    """
-    rows = []
-    matched = 0
-    missing = []
-
-    for name, ticker in mapping.items():
-        reason = missing_reason(tv_data.get(ticker))
-        if reason is None:
-            data = tv_data[ticker]
-            close = data.get("close")
-            volume = data.get("volume")
-
-            vol = int(float(volume)) if volume is not None and not math.isnan(float(volume)) else None
-            prc = float(close)
-
-            rows.append((name, trade_date, vol, prc))
-            matched += 1
+        identity = identities.get(name)
+        if not identity or identity.get("ticker") != ticker:
+            raise DataError("Mapping/identity disagreement: " + name)
+        registry[name] = {"symbol": ticker.split(":")[-1], "kind": identity["type"],
+                          "isin": identity.get("isin"), "names": [name, identity.get("tradingview_name")],
+                          "events": [], "listed_from": None, "identity_verified_from": date(2026, 11, 18)}
+    for name, aliases in evidence["reviewed_names"].items():
+        if name not in registry:
+            raise DataError("Unknown instrument in reviewed name aliases")
+        registry[name]["names"].extend(aliases)
+    for event in sorted(evidence["events"], key=lambda v: v["effective_date"]):
+        name, kind = event["db_name"], event["action"]
+        effective = iso_day(event["effective_date"])
+        if not event.get("source_url", "").startswith(("https://ngxgroup.com/", "https://doclib.ngxgroup.com/", "https://www.ngxgroup.com/")):
+            raise DataError("Lifecycle event requires official evidence URL")
+        if kind == "listed":
+            if name in registry or not event.get("isin"):
+                raise DataError("New listing requires distinct DB name and verified ISIN")
+            registry[name] = {"symbol": event["symbol"], "kind": event["kind"],
+                              "isin": event["isin"], "names": event["names"],
+                              "events": [], "listed_from": effective, "identity_verified_from": effective}
         else:
-            missing.append((name, ticker, reason))
-
-    print(f"  Matched: {matched} instruments")
-    if missing:
-        print(f"  Missing: {len(missing)} instruments (missing/invalid TradingView data)")
-        for name, ticker, reason in missing[:10]:
-            print(f"    - {name} ({ticker}): {reason}")
-        if len(missing) > 10:
-            print(f"    ... and {len(missing) - 10} more")
-
-    return rows
+            item = registry.get(name)
+            if not item or event.get("isin") != item["isin"]:
+                raise DataError("Event identity does not match registry: " + name)
+            if kind not in {"suspended", "delisted", "resumed", "renamed"}:
+                raise DataError("Unknown lifecycle event")
+            if kind == "renamed" and not event.get("new_symbol"):
+                raise DataError("Rename needs new symbol")
+        registry[name]["events"].append(event)
+    return registry
 
 
-# ---------------------------------------------------------------------------
-# Upsert to Postgres
-# ---------------------------------------------------------------------------
-UPSERT_SQL = (
-    "INSERT INTO stock_prices (stock_name, date, volume, price) "
-    "VALUES %s "
-    "ON CONFLICT (stock_name, date) DO UPDATE "
-    "SET volume = EXCLUDED.volume, price = EXCLUDED.price"
-)
+def state_on(item, target):
+    symbol, status = item["symbol"], "active"
+    if item["listed_from"] and target < item["listed_from"]:
+        return symbol, "not-listed"
+    for event in item["events"]:
+        if iso_day(event["effective_date"]) > target:
+            break
+        action = event["action"]
+        if action == "renamed":
+            symbol = event["new_symbol"]
+        elif action == "resumed":
+            status = "active"
+        elif action != "listed":
+            status = action
+    return symbol, status
 
 
-def upsert_to_postgres(rows: list[tuple]) -> int:
-    """Batch upsert rows into Postgres. Returns count of upserted rows."""
-    if not DATABASE_URL:
-        print("ERROR: DATABASE_URL not found in .env")
-        sys.exit(1)
-
-    pg = psycopg2.connect(DATABASE_URL)
-    pg.autocommit = False
-    cur = pg.cursor()
-
-    try:
-        execute_values(cur, UPSERT_SQL, rows, page_size=500)
-        pg.commit()
-        count = len(rows)
-    except Exception as e:
-        pg.rollback()
-        print(f"  ERROR during upsert: {e}")
-        count = 0
-    finally:
-        cur.close()
-        pg.close()
-
-    return count
+def verify_symbol_uniqueness(registry, dates):
+    for target in dates:
+        active = [state_on(item, target)[0] for item in registry.values()
+                  if state_on(item, target)[1] == "active"]
+        if len(active) != len(set(active)):
+            raise DataError("Duplicate active ticker in instrument registry: " + target.isoformat())
 
 
-# ---------------------------------------------------------------------------
-# Telegram Report (sent AFTER upsert)
-# ---------------------------------------------------------------------------
-def send_telegram_report(result: dict):
-    """Send a summary of the stock ingestion to Telegram."""
-    if not TELEGRAM_API_KEY or not TELEGRAM_CHAT_ID:
-        print("  Telegram not configured -- skipping notification.")
-        return
+def allowed_names(item):
+    return {normalized_name(x) for x in item["names"] if x}
 
-    status = "OK" if not result.get("errors") else "ISSUES"
-    lines = [
-        f"[{status}] *Stock Price Ingestion*",
-        f"{result['date']} ({result['day']})",
-        "",
-        "*Results:*",
-        f"  Stocks upserted: *{result['stocks_upserted']}*",
-        f"  Indices upserted: *{result['indices_upserted']}*",
-        f"  Total rows: *{result['total_upserted']}*",
-    ]
 
-    if result.get("missing"):
-        lines.append(f"  Missing: *{len(result['missing'])}*")
-        for name in result["missing"][:5]:
-            lines.append(f"    - {name}")
+def daily_quotes(client, target, now):
+    if now.date() != target:
+        raise DataError("Latest snapshot is never used for a different date")
+    status = client.get("ngxdata/market-status").get("data")
+    if not isinstance(status, dict) or status.get("is_open") not in (True, False):
+        raise DataError("Unknown market status")
+    if status.get("holiday") or target.weekday() >= 5:
+        return None
+    if status["is_open"] or status.get("raw_status") != "AFTER_HOURS" or now.time() < FINAL_REFRESH:
+        raise DataError("No verified final close yet; retry after 16:00 WAT")
+    stocks_payload = client.get("ngxdata/stocks")
+    stock_time = timestamp(stocks_payload.get("as_of"))
+    # A cache may be freshly served but contain older market data: both are checked.
+    if stock_time.date() != target or stock_time.time() < FINAL_REFRESH or stock_time > now + timedelta(minutes=5):
+        raise DataError("Equity snapshot predates final close or belongs to another session")
+    if timestamp(stocks_payload.get("stale_after")) < now:
+        raise DataError("Provider marks equity snapshot stale")
+    stocks = indexed(stocks_payload, "stocks", "symbol", "total")
+    if stocks_payload.get("total_stocks") != len(stocks):
+        raise DataError("Equity snapshot is incomplete")
+    indices_payload = client.get("ngxdata/indices")
+    indices = indexed(indices_payload, "data", "code", "count")
+    # Detect sudden provider-wide omissions. No state advancement on partial data.
+    if len(stocks) < 100 or len(indices) < 7:
+        raise DataError("Unusually small market snapshot; refusing to infer lifecycle changes")
+    for row in stocks.values():
+        if iso_day(row.get("trade_date")) != target:
+            raise DataError("Mixed/stale equity session dates; refusing snapshot")
+    return stocks, indices
 
-    if result.get("recovered"):
-        lines.append(f"  Tickers recovered: *{len(result['recovered'])}*")
-        for item in result["recovered"][:5]:
-            lines.append(f"    - {item['name']}: {item['old']} -> {item['new']}")
 
-    lines.append("")
-    lines.append(f"Elapsed: *{result['elapsed']:.1f}s*")
-
-    if result.get("errors"):
-        lines.append("")
-        lines.append("*Errors:*")
-        for err in result["errors"][:3]:
-            lines.append(f"  - {err[:100]}")
-
-    message = "\n".join(lines)
-
-    try:
-        url = f"https://api.telegram.org/bot{TELEGRAM_API_KEY}/sendMessage"
-        payload = json.dumps({
-            "chat_id": TELEGRAM_CHAT_ID,
-            "text": message,
-            "parse_mode": "Markdown",
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            url, data=payload, headers={"Content-Type": "application/json"}
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            if resp.status == 200:
-                print("  Telegram notification sent.")
+def collect_daily(registry, quotes, target, now, live_ids=None):
+    stocks, indices = quotes
+    verify_symbol_uniqueness(registry, [target])
+    rows, missing = [], []
+    active_symbols, known_symbols = set(), set()
+    for name, item in registry.items():
+        symbol, status = state_on(item, target)
+        known_symbols.add(symbol)
+        if status != "active":
+            continue
+        active_symbols.add(symbol)
+        try:
+            index = item["kind"] == "index"
+            row = (indices if index else stocks).get(symbol)
+            if not row:
+                raise DataError("not returned in complete snapshot")
+            if not index:
+                if normalized_name(row.get("name")) not in allowed_names(item):
+                    raise DataError("equity name changed; identity review needed")
+                if live_ids is not None:
+                    actual = live_ids.get(symbol)
+                    if not actual or actual.get("isin") != item["isin"]:
+                        raise DataError("ISIN missing or mismatched")
+                if iso_day(row["trade_date"]) != target:
+                    raise DataError("source date mismatched")
+                price = number(row.get("current_price"), positive=True)
+                volume = number(row.get("volume"), integral=True, nullable=True)
             else:
-                print(f"  Telegram responded with status {resp.status}")
-    except Exception as e:
-        print(f"  Failed to send Telegram notification: {e}")
+                updated = timestamp(row.get("currentDateTime"))
+                if (updated.date() != target or updated.time() < MARKET_CLOSE
+                        or updated > now + timedelta(minutes=5)):
+                    raise DataError("index date/close timestamp not verified")
+                price, volume = number(row.get("currentPrice"), positive=True), None
+            rows.append((name, target, volume, price))
+        except (DataError, KeyError) as exc:
+            missing.append({"name": name, "symbol": symbol, "date": target.isoformat(), "reason": str(exc)})
+    candidates = [{"symbol": symbol, "name": row.get("name"), "status": "pending-verification"}
+                  for symbol, row in sorted(stocks.items()) if symbol not in known_symbols]
+    return rows, missing, candidates
 
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
-def main(argv=None):
+def identifier_master(client):
+    if client.tier not in {"starter", "professional", "institutional"}:
+        return None
+    data = client.get("ngxdata/identifiers", {"limit": 500})
+    rows = data.get("identifiers")
+    if (not isinstance(rows, list) or data.get("has_more") or data.get("count") != len(rows)
+            or data.get("total") != len(rows)):
+        raise DataError("Incomplete security master")
+    result = {}
+    for row in rows:
+        symbol = row.get("symbol")
+        if not symbol or symbol in result:
+            raise DataError("Ambiguous security master ticker")
+        result[symbol] = row
+    return result
+
+
+def history(client, symbol, index, start, end):
+    if client.tier not in HISTORY_TIERS:
+        raise EntitlementError("Historical access unavailable on current plan")
+    escaped = quote(symbol, safe="")
+    path = f"ngxdata/indices/{escaped}/history" if index else f"ngxdata/prices/{escaped}"
+    payload = client.get(path, {"from": start.isoformat(), "to": end.isoformat()})
+    if payload.get("code" if index else "symbol") != symbol:
+        raise DataError("History response symbol/code mismatch")
+    entries = payload.get("history" if index else "prices")
+    if not isinstance(entries, list) or payload.get("count") != len(entries):
+        raise DataError("Incomplete history response")
+    result = {}
+    for row in entries:
+        if not isinstance(row, dict):
+            raise DataError("Invalid historical bar")
+        if not index and row.get("symbol") != symbol:
+            raise DataError("Historical bar belongs to another ticker")
+        session = iso_day(row.get("date" if index else "trade_date"))
+        if not start <= session <= end:
+            # A provider may silently clamp a date request to its latest session.
+            raise DataError("Historical provider returned a date outside the requested window")
+        if session in result:
+            raise DataError("Duplicate historical session")
+        price = number(row.get("value" if index else "close_price"), positive=True)
+        volume = None if index else number(row.get("volume"), integral=True, nullable=True)
+        result[session] = (volume, price)
+    return result
+
+
+def plan_gaps(registry, calendar, existing):
+    """Group missing trading sessions by stable DB name and effective ticker."""
+    verify_symbol_uniqueness(registry, calendar)
+    pending = {}
+    for name, item in registry.items():
+        for session in sorted(calendar):
+            symbol, status = state_on(item, session)
+            if status == "active" and session >= item["identity_verified_from"] and (name, session) not in existing:
+                pending.setdefault((name, symbol), set()).add(session)
+    return pending
+
+
+def recover_history(client, registry, start, end, existing, max_symbols=15, live_ids=None, rotation_day=None):
+    # ASI's actual dated observations form the market calendar; never use wall-clock
+    # weekdays, never infer absent dates, and never ask for today's unfinished bar.
+    calendar = history(client, INDEX_ASI, True, start, end)
+    if not calendar:
+        raise DataError("No independently dated ASI sessions in the requested window")
+    pending = plan_gaps(registry, calendar, existing)
+    recovered, gaps = [], []
+    # Rotate fairly using oldest missing dates and stable name, avoiding a fixed
+    # alphabetical first page if a symbol has permanently unavailable historical data.
+    groups = sorted(pending, key=lambda key: (min(pending[key]), key))
+    if groups:
+        offset = ((rotation_day or date.today()).toordinal() * max_symbols) % len(groups)
+        groups = groups[offset:] + groups[:offset]
+    for idx, (name, symbol) in enumerate(groups):
+        days = pending[(name, symbol)]
+        item = registry[name]
+        reason = None
+        try:
+            if idx >= max_symbols or client.remaining <= 0:
+                raise QuotaError("Deferred to subsequent bounded backfill run")
+            # The identity of a historical ticker must be verified independently.
+            # A known historical rename is explicit; never substitute the current ticker.
+            if live_ids is not None and item["kind"] != "index":
+                current = live_ids.get(symbol)
+                if not current or current.get("isin") != item["isin"]:
+                    raise DataError("Historical ticker ISIN not verified by security master")
+            data = calendar if symbol == INDEX_ASI else history(
+                client, symbol, item["kind"] == "index", min(days), max(days))
+            for session in sorted(days):
+                if session in data:
+                    volume, price = data[session]
+                    recovered.append((name, session, volume, price))
+                else:
+                    gaps.append({"name": name, "symbol": symbol, "date": session.isoformat(),
+                                 "reason": "No exact dated historical bar returned"})
+        except (QuotaError, EntitlementError) as exc:
+            reason = str(exc)
+            if not reason.startswith("Deferred"):
+                # No further requests after explicit quota/authorization rejection.
+                client.remaining = 0
+        except DataError as exc:
+            reason = str(exc)
+        if reason:
+            gaps.extend({"name": name, "symbol": symbol, "date": session.isoformat(), "reason": reason}
+                        for session in sorted(days))
+    return recovered, gaps, len(calendar)
+
+
+def connect_db(readonly=False):
+    # Lazy import keeps pure validation tests independent of PostgreSQL.
+    import psycopg2
+    url = os.environ.get("DATABASE_URL")
+    if not url:
+        raise DataError("DATABASE_URL is missing")
+    conn = psycopg2.connect(url, connect_timeout=10)
+    conn.set_session(readonly=readonly, autocommit=False)
+    return conn
+
+
+def existing_rows(start, end):
+    conn = connect_db(readonly=True)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT stock_name, date FROM stock_prices WHERE date BETWEEN %s AND %s", (start, end))
+            return {(name, day if isinstance(day, date) else iso_day(day)) for name, day in cur.fetchall()}
+    finally:
+        conn.close()
+
+
+def insert_rows(daily, historical):
+    """Historical inserts cannot overwrite records, including concurrent writes."""
+    from psycopg2.extras import execute_values
+    keys = [(row[0], row[1]) for row in daily + historical]
+    if len(set(keys)) != len(keys):
+        raise DataError("Duplicate instrument/date rows before transaction")
+    if not keys:
+        return 0, 0
+    conn = connect_db()
+    prefix = "INSERT INTO stock_prices (stock_name, date, volume, price) VALUES %s "
+    try:
+        with conn.cursor() as cur:
+            inserted = updated = 0
+            if historical:
+                inserted = len(execute_values(cur, prefix +
+                    "ON CONFLICT (stock_name, date) DO NOTHING RETURNING stock_name",
+                    historical, page_size=500, fetch=True))
+            if daily:
+                updated = len(execute_values(cur, prefix +
+                    "ON CONFLICT (stock_name, date) DO UPDATE SET volume=EXCLUDED.volume, price=EXCLUDED.price RETURNING stock_name",
+                    daily, page_size=500, fetch=True))
+        conn.commit()
+        return updated, inserted
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def discovery_state(old, missing, candidates, target):
+    previous = old.get("last_session")
+    if previous and iso_day(previous) >= target:
+        return old  # Never double-count someone rerunning the same session.
+    misses = {}
+    for row in missing:
+        symbol = row["symbol"]
+        count = old.get("missing", {}).get(symbol, {}).get("sessions", 0) + 1
+        misses[symbol] = {"sessions": count, "last_seen_missing": target.isoformat(),
+                           "status": "review-required" if count >= 3 else "temporarily-missing"}
+    found = {}
+    for item in candidates:
+        sym = item["symbol"]
+        prior = old.get("candidates", {}).get(sym, {})
+        found[sym] = dict(item, first_seen=prior.get("first_seen", target.isoformat()))
+    return {"last_session": target.isoformat(), "missing": misses, "candidates": found}
+
+
+def telegram(message):
+    token = os.environ.get("TELEGRAM_API_KEY")
+    chat = os.environ.get("TELEGRAM_CHAT_ID")
+    if not token or not chat:
+        print("Telegram not configured")
+        return False
+    try:
+        data = json.dumps({"chat_id": chat, "text": message}).encode()
+        req = Request("https://api.telegram.org/bot" + token + "/sendMessage", data=data,
+                      headers={"Content-Type": "application/json"})
+        with build_opener(NoRedirect).open(req, timeout=10) as rsp:
+            success = rsp.status == 200 and json.load(rsp).get("ok") is True
+        if success and os.environ.get("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                out.write("alert_sent=true\n")
+        return bool(success)
+    except Exception:
+        print("Telegram notification failed")
+        return False
+
+
+def main(argv=None, *, now=None, client_factory=Kobo):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dry-run", action="store_true",
-                        help="Fetch and validate recovery; no file/database writes or notifications")
+    parser.add_argument("--dry-run", action="store_true", help="No writes or notifications; historical planning may read DB")
+    parser.add_argument("--backfill-from", type=date.fromisoformat,
+                        default=os.environ.get("KOBO_BACKFILL_FROM") or None)
+    parser.add_argument("--backfill-to", type=date.fromisoformat)
+    parser.add_argument("--target-date", type=date.fromisoformat, default=os.environ.get("INGEST_TARGET_DATE") or None)
+    parser.add_argument("--backfill-only", action="store_true")
+    parser.add_argument("--auto-backfill", action="store_true", help="For entitled keys, check up to 90 recent days for gaps")
+    parser.add_argument("--max-backfill-symbols", type=int, default=15)
+    parser.add_argument("--max-requests", type=int, default=25)
     args = parser.parse_args(argv)
-    start = time.time()
-    now = datetime.now(WAT)
-    today = now.strftime("%Y-%m-%d")
-
-    # Skip weekends -- Nigerian Stock Exchange is closed Sat/Sun
-    if now.weekday() >= 5 and not args.dry_run:
-        print(f"Weekend ({now.strftime('%A')}) -- markets closed. Skipping.")
-        sys.exit(0)
-
-    print("=" * 60)
-    print("  DAILY STOCK PRICE INGESTION")
-    print("=" * 60)
-    print(f"  Date:   {today} (WAT)")
-    print()
-
-    # 1. Load mapping
-    print("[1/5] Loading stock mapping...")
-    mapping = load_mapping()
-    identities = load_identities()
-
-    # 2. Fetch from TradingView
-    print("\n[2/5] Fetching from TradingView Screener...")
-    tv_data = fetch_all_nigerian_stocks(mapping)
-
-    # Every failure is retried and checked for a verified rename before building rows.
-    mapping, tv_data, recovery = recover_failed_tickers(mapping, tv_data, identities, args.dry_run)
-
-    # 3. Build rows
-    print("\n[3/5] Matching stocks...")
-    rows = build_rows(mapping, tv_data, today)
-
-    # Count stocks vs indices
-    index_names = {name for name, ticker in mapping.items() if ticker in INDEX_TICKERS}
-    indices_upserted = sum(1 for r in rows if r[0] in index_names)
-    stocks_upserted = len(rows) - indices_upserted
-    unresolved_reasons = {item["name"]: item["reason"] for item in recovery.get("unresolved", [])}
-    missing = [f"{name} ({ticker}): {unresolved_reasons.get(name, reason)}" for name, ticker in mapping.items()
-               if (reason := missing_reason(tv_data.get(ticker))) is not None]
-    errors = [f"{len(missing)} mapped instruments have missing/invalid data"] if missing else []
-
-    if args.dry_run:
-        print(f"\nDRY RUN: {stocks_upserted} stocks/funds + {indices_upserted} indices "
-              f"= {len(rows)}/{len(mapping)} valid rows. No writes or notifications.")
-        return 1 if missing else 0
-
-    # 4. Upsert
-    print(f"\n[4/5] Upserting {len(rows)} rows to Postgres...")
-    count = upsert_to_postgres(rows) if rows else 0
-    if count != len(rows):
-        errors.append(f"Database upsert failed: {count}/{len(rows)} rows written")
-        stocks_upserted = indices_upserted = 0
-
-    elapsed = time.time() - start
-    print()
-    print("=" * 60)
-    print(f"  INGESTION COMPLETE")
-    print(f"  Date:     {today}")
-    print(f"  Stocks:   {stocks_upserted}")
-    print(f"  Indices:  {indices_upserted}")
-    print(f"  Total:    {count} rows upserted")
-    print(f"  Elapsed:  {elapsed:.1f}s")
-    print("=" * 60)
-
-    # 5. Telegram report (AFTER upsert)
-    print("\n[5/5] Sending Telegram report...")
-    send_telegram_report({
-        "date": today,
-        "day": now.strftime("%A"),
-        "stocks_upserted": stocks_upserted,
-        "indices_upserted": indices_upserted,
-        "total_upserted": count,
-        "missing": missing,
-        "elapsed": elapsed,
-        "errors": errors,
-        "recovered": recovery["recovered"],
-    })
-    return 1 if errors else 0
+    now = now or datetime.now(WAT)
+    target = args.target_date or now.date()
+    if not 1 <= args.max_requests <= 100 or not 1 <= args.max_backfill_symbols <= 50:
+        parser.error("Request/symbol limits out of range")
+    if args.backfill_only and not args.backfill_from:
+        parser.error("--backfill-only requires --backfill-from")
+    end = args.backfill_to or target - timedelta(days=1)
+    if args.backfill_to and (args.backfill_to >= target or (not args.backfill_from and not args.auto_backfill)):
+        parser.error("--backfill-to requires a historical window ending before the target")
+    if args.backfill_from and (args.backfill_from < date(2026, 11, 18) or args.backfill_from > end or end >= target or
+                              (end - args.backfill_from).days > 366):
+        parser.error("Backfill window must be Nov 18, 2026 or later, contain only past dates, and span at most 367 days")
+    report = {"target_date": target.isoformat(), "history_from": str(args.backfill_from or ""),
+              "history_to": str(end) if args.backfill_from else "", "missing": [], "candidates": [],
+              "history_gaps": [], "errors": [], "warnings": [], "dry_run": args.dry_run}
+    daily, historical = [], []
+    old_state = new_state = None
+    try:
+        registry = load_registry()
+        client = client_factory(os.environ.get("KOBO_API_KEY"), args.max_requests)
+        client.usage()
+        if args.auto_backfill and not args.backfill_from:
+            if client.tier in HISTORY_TIERS:
+                args.backfill_from = max(date(2026, 12, 2), target - timedelta(days=90))
+                if args.backfill_from > end:
+                    raise DataError("Automatic backfill start is after its requested end")
+                report["history_from"], report["history_to"] = str(args.backfill_from), str(end)
+            else:
+                report["warnings"].append("Automatic historical gap checks require historical entitlement; Free cannot verify old gaps")
+        live_ids = identifier_master(client)
+        if live_ids is None:
+            report["warnings"].append("No live equity ISIN feed on this plan; strict reviewed ticker/name mapping only")
+        if not args.backfill_only:
+            quotes = daily_quotes(client, target, now)
+            if quotes is not None:
+                daily, report["missing"], report["candidates"] = collect_daily(
+                    registry, quotes, target, now, live_ids)
+                old_state = load_json(STATE, {})
+                new_state = discovery_state(old_state, report["missing"], report["candidates"], target)
+                if report["missing"]:
+                    report["errors"].append("Daily gaps remain")
+            else:
+                report["warnings"].append("Holiday/weekend: no daily session expected")
+        if args.backfill_from:
+            if client.tier not in HISTORY_TIERS:
+                report["errors"].append(f"Historical access unavailable; requested dates {args.backfill_from} to {end} remain unverified")
+            else:
+                try:
+                    present = existing_rows(args.backfill_from, end)
+                    historical, report["history_gaps"], report["calendar_sessions"] = recover_history(
+                        client, registry, args.backfill_from, end, present, args.max_backfill_symbols, live_ids, target)
+                    if report["history_gaps"]:
+                        report["errors"].append("Historical gaps remain; see exact dates in report")
+                except DataError as exc:
+                    report["errors"].append(f"Historical window {args.backfill_from} to {end}: {exc}")
+                except Exception as exc:
+                    report["errors"].append("Historical planning failed: " + type(exc).__name__)
+        if not args.dry_run:
+            report["daily_written"], report["historical_inserted"] = insert_rows(daily, historical)
+            if new_state is not None and new_state != old_state:
+                if load_json(STATE, {}) != old_state:
+                    raise DataError("Discovery state changed during run; refusing to overwrite")
+                write_json(STATE, new_state)
+        else:
+            report["daily_planned"], report["historical_planned"] = len(daily), len(historical)
+    except DataError as exc:
+        report["errors"].append(str(exc))
+    except Exception as exc:
+        # Do not print database DSNs, response payloads or API tokens.
+        report["errors"].append("Unexpected failure: " + type(exc).__name__)
+    print(json.dumps(report, indent=2, default=str))
+    if not args.dry_run:
+        try:
+            write_json(REPORT, report)
+        except Exception:
+            report["errors"].append("Failed to save recovery report")
+        status = "ISSUES" if report["errors"] else "OK"
+        details = [f"[{status}] Stock ingestion target {target}",
+                   f"Daily rows: {report.get('daily_written', 0)}",
+                   f"Historical rows added: {report.get('historical_inserted', 0)}",
+                   f"Missing daily: {len(report['missing'])}; historical: {len(report['history_gaps'])}",
+                   f"New candidates for review: {len(report['candidates'])}"]
+        if report["history_from"]:
+            details.append("Backfill dates: " + report["history_from"] + " to " + report["history_to"])
+        details.extend(report["errors"][:4])
+        details.extend(report["warnings"][:3])
+        url = os.environ.get("GITHUB_SERVER_URL", "") + "/" + os.environ.get("GITHUB_REPOSITORY", "") + "/actions/runs/" + os.environ.get("GITHUB_RUN_ID", "")
+        if os.environ.get("GITHUB_RUN_ID"):
+            details.append(url)
+        telegram("\n".join(details))
+    return 1 if report["errors"] else 0
 
 
 if __name__ == "__main__":
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(ROOT / ".env")
+    except ImportError:
+        pass
     sys.exit(main())

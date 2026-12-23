@@ -1,0 +1,77 @@
+{
+  "reviewed_names": {
+    "CAP Plc": [
+      "Chemical and Allied Products Plc"
+    ],
+    "Chapel Hill Denham Nig. Infras Debt Fund": [
+      "Nigeria Infrastructure Debt Fund"
+    ],
+    "Ecobank Transnational Inc": [
+      "Ecobank Transnational Incorporated"
+    ],
+    "EkoCorp Plc": [
+      "Eko Corporation Plc"
+    ],
+    "International Energy Insurance Company": [
+      "International Energy Insurance Plc"
+    ],
+    "McNichols Plc": [
+      "McNichols Consolidated Plc"
+    ],
+    "Nigerian Enamelware Company Plc": [
+      "Enamelware Nigeria Plc"
+    ],
+    "Okomu Palm Oil Plc": [
+      "Okomu Oil Palm Plc"
+    ],
+    "R.T. Briscoe Nigeria Plc": [
+      "RT Briscoe Nigeria Plc"
+    ],
+    "SFS Real Estate Investment Trust": [
+      "SFS Real Estate Investment Trust Fund"
+    ],
+    "Transnational Corporation of Nigeria PLC": [
+      "Transnational Corporation Plc"
+    ],
+    "UH REAL ESTATE INVESTMENT TRUST": [
+      "UHREIT"
+    ]
+  },
+  "reviewed_name_evidence": {
+    "CAP Plc": "https://ngxgroup.com/exchange/data/company-profile/?directory=companydirectory&symbol=CAP",
+    "Chapel Hill Denham Nig. Infras Debt Fund": "https://ngxgroup.com/exchange/data/company-profile/?directory=companydirectory&symbol=NIDF",
+    "Ecobank Transnational Inc": "https://ngxgroup.com/exchange/data/company-profile/?directory=companydirectory&symbol=ETI",
+    "EkoCorp Plc": "https://ngxgroup.com/exchange/data/company-profile/?directory=companydirectory&symbol=EKOCORP",
+    "International Energy Insurance Company": "https://ngxgroup.com/exchange/data/company-profile/?directory=companydirectory&symbol=INTENEGINS",
+    "McNichols Plc": "https://ngxgroup.com/exchange/data/company-profile/?directory=companydirectory&symbol=MCNICHOLS",
+    "Nigerian Enamelware Company Plc": "https://ngxgroup.com/exchange/data/company-profile/?directory=companydirectory&symbol=ENAMELWA",
+    "Okomu Palm Oil Plc": "https://ngxgroup.com/exchange/data/company-profile/?directory=companydirectory&symbol=OKOMUOIL",
+    "R.T. Briscoe Nigeria Plc": "https://ngxgroup.com/exchange/data/company-profile/?directory=companydirectory&symbol=RTBRISCOE",
+    "SFS Real Estate Investment Trust": "https://ngxgroup.com/exchange/data/company-profile/?directory=companydirectory&symbol=SFSREIT",
+    "Transnational Corporation of Nigeria PLC": "https://ngxgroup.com/exchange/data/company-profile/?directory=companydirectory&symbol=TRANSCORP",
+    "UH REAL ESTATE INVESTMENT TRUST": "https://ngxgroup.com/exchange/data/company-profile/?directory=companydirectory&symbol=UHREIT"
+  },
+  "events": [
+    {
+      "db_name": "Coronation Insurance Plc",
+      "action": "suspended",
+      "symbol": "WAPIC",
+      "isin": "NGWAPIC00004",
+      "effective_date": "2026-11-27",
+      "source_url": "https://doclib.ngxgroup.com/Financial_NewsDocs/48460_CORONATION_INSURANCE_PLC-TRADING_SUSPENSION_CORPORATE_ACTIONS_NOVEMBER_2026.pdf"
+    },
+    {
+      "db_name": "Dangote Petroleum Refinery & Petrochemicals FZE",
+      "action": "listed",
+      "symbol": "DANGREF",
+      "isin": "NGDANGREF000",
+      "kind": "stock",
+      "names": [
+        "Dangote Petroleum Refinery And Petrochemicals Fze",
+        "Dangote Petroleum Refinery & Petrochemicals FZE"
+      ],
+      "effective_date": "2026-12-01",
+      "source_url": "https://doclib.ngxgroup.com/Financial_NewsDocs/DPRP_-_Corprate_Announcement.pdf"
+    }
+  ]
+}
